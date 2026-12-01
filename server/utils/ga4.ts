@@ -154,16 +154,46 @@ const ym = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 6)}`
 function str(fieldName: string, value: string): Filter {
   return { filter: { fieldName, stringFilter: { matchType: 'EXACT', value } } }
 }
-/** A landing is stored without "www."; GA4 may report either form, so match both. */
+/** A landing is stored without "www."; GA4 may report either form, so match both.
+ *  A landing may also carry a path ("fansguider.com/emmamorgan"): then it is the sessions that
+ *  landed on that path (GA4 landingPage) of that domain. */
 export function bareHost(h: string): string {
   return String(h).toLowerCase().replace(/^www\./, '')
 }
-function hostVariants(h: string): string[] {
+export function splitLanding(h: string): { host: string; path: string } {
   const b = bareHost(h)
-  return isMock() ? [h] : [b, `www.${b}`]
+  const i = b.indexOf('/')
+  return i < 0 ? { host: b, path: '' } : { host: b.slice(0, i), path: b.slice(i).replace(/\/+$/, '') }
+}
+function hostVariants(h: string): string[] {
+  const b = splitLanding(h).host
+  return isMock() ? [b] : [b, `www.${b}`]
+}
+function pathFilter(path: string): Filter {
+  return { orGroup: { expressions: [
+    { filter: { fieldName: 'landingPage', stringFilter: { matchType: 'EXACT', value: path, caseSensitive: false } } },
+    { filter: { fieldName: 'landingPage', stringFilter: { matchType: 'BEGINS_WITH', value: `${path}/`, caseSensitive: false } } },
+  ] } }
 }
 function hostFilter(h: string): Filter {
-  return { filter: { fieldName: 'hostName', inListFilter: { values: hostVariants(h) } } }
+  const { path } = splitLanding(h)
+  const host = { filter: { fieldName: 'hostName', inListFilter: { values: hostVariants(h) } } }
+  return path && !isMock() ? { andGroup: { expressions: [host, pathFilter(path)] } } : host
+}
+/** Maps a GA4 (hostName, landingPage) row to the landing key (bareHost of its stored hostname).
+ *  A landing with a matching path wins over a plain-domain landing of the same domain. */
+function landingMatcher(landingHosts: string[]) {
+  const parsed = landingHosts.map((h) => ({ key: bareHost(h), ...splitLanding(h) }))
+    .sort((a, b) => b.path.length - a.path.length)
+  return (hostName: string, landingPage = ''): string | undefined => {
+    const host = bareHost(hostName)
+    const page = String(landingPage).toLowerCase()
+    for (const l of parsed) {
+      if (l.host !== host) continue
+      if (!l.path || isMock() || page === l.path || page.startsWith(`${l.path}/`)) return l.key
+    }
+    return undefined
+  }
 }
 function and(...expressions: Filter[]): Filter {
   return expressions.length === 1 ? expressions[0] : { andGroup: { expressions } }
@@ -484,15 +514,16 @@ export async function getOverview(landings: Landing[], from: string, to: string)
   return cached(key, false, async () => {
     const empty = { range, prev, mock: isMock(), fetchedAt: new Date().toISOString(), rows: [] as OverviewRow[] }
     if (!hosts.length) return empty
-    const hostIn = { filter: { fieldName: 'hostName', inListFilter: { values: hosts } } }
+    const hostIn = { filter: { fieldName: 'hostName', inListFilter: { values: [...new Set(hosts)] } } }
     const lead = { andGroup: { expressions: [hostIn, str('eventName', leadEvent)] } }
+    const match = landingMatcher(landings.map((l) => l.hostname))
     const both = [{ startDate: range.from, endDate: range.to }, { startDate: prev.from, endDate: prev.to }]
     const cur = [both[0]]
     const reps = await runReports({
-      totals: { dimensions: [{ name: 'hostName' }], metrics: [{ name: 'sessions' }], dateRanges: both, dimensionFilter: hostIn, limit: 1000 },
-      leads: { dimensions: [{ name: 'hostName' }], metrics: [{ name: 'eventCount' }, { name: 'sessions' }], dateRanges: both, dimensionFilter: lead, limit: 1000 },
-      daily: { dimensions: [{ name: 'hostName' }, { name: 'date' }], metrics: [{ name: 'sessions' }], dateRanges: cur, dimensionFilter: hostIn, limit: 50000 },
-      dailyLeads: { dimensions: [{ name: 'hostName' }, { name: 'date' }], metrics: [{ name: 'eventCount' }], dateRanges: cur, dimensionFilter: lead, limit: 50000 },
+      totals: { dimensions: [{ name: 'hostName' }, { name: 'landingPage' }], metrics: [{ name: 'sessions' }], dateRanges: both, dimensionFilter: hostIn, limit: 50000 },
+      leads: { dimensions: [{ name: 'hostName' }, { name: 'landingPage' }], metrics: [{ name: 'eventCount' }, { name: 'sessions' }], dateRanges: both, dimensionFilter: lead, limit: 50000 },
+      daily: { dimensions: [{ name: 'hostName' }, { name: 'landingPage' }, { name: 'date' }], metrics: [{ name: 'sessions' }], dateRanges: cur, dimensionFilter: hostIn, limit: 100000 },
+      dailyLeads: { dimensions: [{ name: 'hostName' }, { name: 'landingPage' }, { name: 'date' }], metrics: [{ name: 'eventCount' }], dateRanges: cur, dimensionFilter: lead, limit: 100000 },
     })
     const days = allDays(range.from, range.to)
     const dayIndex = new Map(days.map((d, i) => [d, i]))
@@ -502,26 +533,26 @@ export async function getOverview(landings: Landing[], from: string, to: string)
       spark: new Array(days.length).fill(0), sparkLeads: new Array(days.length).fill(0),
     }]))
     for (const row of reps.totals.rows ?? []) {
-      const o = rows.get(bareHost(row.dimensionValues[0].value))
+      const o = rows.get(match(row.dimensionValues[0].value, row.dimensionValues[1].value) ?? '')
       if (!o) continue
       const ri = rangeIndex(reps.totals, row)
       { const k = ri ? 'prev' : 'value'; o.sessions[k] = (o.sessions[k] ?? 0) + num(row.metricValues[0]) }
     }
     for (const row of reps.leads.rows ?? []) {
-      const o = rows.get(bareHost(row.dimensionValues[0].value))
+      const o = rows.get(match(row.dimensionValues[0].value, row.dimensionValues[1].value) ?? '')
       if (!o) continue
       const ri = rangeIndex(reps.leads, row)
       { const k = ri ? 'prev' : 'value'; o.leads[k] = (o.leads[k] ?? 0) + num(row.metricValues[0]) }
       { const k = ri ? 'prev' : 'value'; o.leadSessions[k] = (o.leadSessions[k] ?? 0) + num(row.metricValues[1]) }
     }
     for (const row of reps.daily.rows ?? []) {
-      const o = rows.get(bareHost(row.dimensionValues[0].value))
-      const i = dayIndex.get(ymd(row.dimensionValues[1].value))
+      const o = rows.get(match(row.dimensionValues[0].value, row.dimensionValues[1].value) ?? '')
+      const i = dayIndex.get(ymd(row.dimensionValues[2].value))
       if (o && i !== undefined) o.spark[i] += num(row.metricValues[0])
     }
     for (const row of reps.dailyLeads.rows ?? []) {
-      const o = rows.get(bareHost(row.dimensionValues[0].value))
-      const i = dayIndex.get(ymd(row.dimensionValues[1].value))
+      const o = rows.get(match(row.dimensionValues[0].value, row.dimensionValues[1].value) ?? '')
+      const i = dayIndex.get(ymd(row.dimensionValues[2].value))
       if (o && i !== undefined) o.sparkLeads[i] += num(row.metricValues[0])
     }
     return { ...empty, rows: [...rows.values()] }
@@ -533,11 +564,13 @@ export async function getOverview(landings: Landing[], from: string, to: string)
 /** Daily sessions and leads per hostname for the last `days` full days (yesterday back). */
 export async function dailyByHost(hosts: string[], days: number) {
   const leadEvent = leadEventName()
-  const hostIn = { filter: { fieldName: 'hostName', inListFilter: { values: hosts.flatMap(hostVariants) } } }
+  const hostIn = { filter: { fieldName: 'hostName', inListFilter: { values: [...new Set(hosts.flatMap(hostVariants))] } } }
+  const match = landingMatcher(hosts)
   const range = [{ startDate: `${days}daysAgo`, endDate: 'yesterday' }]
+  const dims = [{ name: 'hostName' }, { name: 'landingPage' }, { name: 'date' }]
   const reps = await runReports({
-    s: { dimensions: [{ name: 'hostName' }, { name: 'date' }], metrics: [{ name: 'sessions' }], dateRanges: range, dimensionFilter: hostIn, limit: 50000 },
-    l: { dimensions: [{ name: 'hostName' }, { name: 'date' }], metrics: [{ name: 'eventCount' }], dateRanges: range, dimensionFilter: { andGroup: { expressions: [hostIn, str('eventName', leadEvent)] } }, limit: 50000 },
+    s: { dimensions: dims, metrics: [{ name: 'sessions' }], dateRanges: range, dimensionFilter: hostIn, limit: 100000 },
+    l: { dimensions: dims, metrics: [{ name: 'eventCount' }], dateRanges: range, dimensionFilter: { andGroup: { expressions: [hostIn, str('eventName', leadEvent)] } }, limit: 100000 },
   })
   const out = new Map<string, Map<string, { sessions: number; leads: number }>>()
   const get = (h: string, d: string) => {
@@ -546,7 +579,13 @@ export async function dailyByHost(hosts: string[], days: number) {
     if (!m.has(d)) m.set(d, { sessions: 0, leads: 0 })
     return m.get(d)!
   }
-  for (const row of reps.s.rows ?? []) get(bareHost(row.dimensionValues[0].value), ymd(row.dimensionValues[1].value)).sessions += num(row.metricValues[0])
-  for (const row of reps.l.rows ?? []) get(bareHost(row.dimensionValues[0].value), ymd(row.dimensionValues[1].value)).leads += num(row.metricValues[0])
+  for (const row of reps.s.rows ?? []) {
+    const k = match(row.dimensionValues[0].value, row.dimensionValues[1].value)
+    if (k) get(k, ymd(row.dimensionValues[2].value)).sessions += num(row.metricValues[0])
+  }
+  for (const row of reps.l.rows ?? []) {
+    const k = match(row.dimensionValues[0].value, row.dimensionValues[1].value)
+    if (k) get(k, ymd(row.dimensionValues[2].value)).leads += num(row.metricValues[0])
+  }
   return out
 }

@@ -238,7 +238,7 @@ const roleOptions = computed(() => [{ value: 'user', label: t('Користув�
     <template v-else-if="tab === 'landings'">
       <section class="card">
         <h3>{{ t('Новий лендинг') }}</h3>
-        <p class="note">{{ t('Домен має збігатися з hostname у GA4 (без https:// і шляху).') }}</p>
+        <p class="note">{{ t('Домен має збігатися з hostname у GA4 (без https://). Кілька лендингів на одному домені: додайте шлях, напр. fansguider.com/emmamorgan.') }}</p>
         <div class="form">
           <label class="field">{{ t('Назва (модель)') }} <input v-model="nl.name" class="input" :placeholder="t('Напр. Fansguider')"></label>
           <label class="field">{{ t('Домен') }} <input v-model="nl.hostname" class="input" placeholder="fans-guider.com" list="ga-hosts"></label>

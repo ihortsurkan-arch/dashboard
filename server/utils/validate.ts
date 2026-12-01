@@ -23,8 +23,9 @@ export function cleanIds(v: unknown): number[] {
 
 export function cleanHostname(v: unknown): string {
   let h = String(v ?? '').trim().toLowerCase()
-  h = h.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '')
-  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(h)) throw createError({ statusCode: 400, statusMessage: 'Некоректний домен лендингу' })
+  // "domain" or "domain/path" — a path lets several landings share one domain (e.g. fansguider.com/emmamorgan).
+  h = h.replace(/^https?:\/\//, '').replace(/[?#].*$/, '').replace(/^www\./, '').replace(/\/+$/, '')
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}(\/[a-z0-9._~%-]+)*$/.test(h)) throw createError({ statusCode: 400, statusMessage: 'Некоректний домен лендингу' })
   return h
 }
 
